@@ -1,0 +1,6 @@
+# Rendering and art direction
+One dominant hologram, deep near-black canvas, ice cyan primary, amber only for actionable cues. Use thin rings and restrained scan lines, not excessive neon, generic glass cards, fake charts or visual clutter. Show real camera preview, tracking status and a concise gesture hint. Keep legibility on projector.
+
+Generate sphere vertices via Fibonacci sampling; use seeded deterministic points. Render using ModernGL buffers and GLSL with perspective and real depth, point sprites, controlled glow and time-based motion. Prefer hardware acceleration and reusable buffers; do not allocate thousands of Python objects each frame. Keep background and overlay rendering in same window/event loop. Test GL profile compatibility, shader compilation, context resize and high DPI. Implement CPU projection fallback only if needed and label it accurately.
+
+Use damped transforms, subtle idle motion, quick response to gestures. Optional morph uses same particle count and deterministic correspondence; interpolate over time, interrupt safely. Keep visual effects subordinate to input responsiveness. No external 3D models required. Avoid claiming true physical AR anchoring unless implemented and validated.

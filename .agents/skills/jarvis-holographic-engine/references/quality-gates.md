@@ -1,0 +1,4 @@
+# QA and performance gates
+Unit tests: normalized pinch ratio, hysteresis, invalid landmarks, stale timeout, two-hand scale clamp, state transitions and reset. Synthetic fixtures are for testing only, never shown as live camera input.
+Manual hardware tests: camera denied/disconnected, no hand, one hand, two hands, re-acquisition, low light, background people, repeated visitors, fullscreen, exit, restart and mouse fallback. Confirm no frames recorded or uploaded. Test offline after local assets installed.
+Performance: measure FPS and inference time separately, latest-frame queue bounded, avoid CPU busy loops, GPU buffers reused, no steadily growing resource usage. Aim for stable 30 FPS on exhibition laptop; reduce particle count or preview resolution if needed. Do not report target as observed result. Keep an emergency mouse-only mode and documented launch instructions. Prioritize core reliability over optional effects.
