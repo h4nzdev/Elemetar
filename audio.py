@@ -111,7 +111,21 @@ class SoundFX:
         ring = np.sin(2 * np.pi * (720 - 380 * t) * t) * 0.22 * np.exp(-t * 5.0)
         self.sounds['DEFEAT'] = _to_sound((boom + shatter + ring) * _envelope(n, 0.02, 0.55), 0.52)
 
-    BLAST = {'LAVA': 'EARTH', 'STEAM': 'WATER', 'ICE': 'WATER', 'SAND': 'AIR', 'MUD': 'EARTH'}
+        # Sentinel warning pulse before an attack
+        n = int(sr * 0.34)
+        t = np.linspace(0.0, 0.34, n, dtype=np.float32)
+        pulse = (np.sin(2 * np.pi * 330 * t) * 0.5 + np.sin(2 * np.pi * 495 * t) * 0.3) * (np.sin(2 * np.pi * 9 * t) > 0)
+        self.sounds['ALERT'] = _to_sound(pulse * _envelope(n, 0.04, 0.45), 0.30)
+
+        # Wrong element resists: dull metallic deflection
+        n = int(sr * 0.24)
+        t = np.linspace(0.0, 0.24, n, dtype=np.float32)
+        clank = np.sin(2 * np.pi * 640 * t) * 0.35 + _smooth_noise(rng, n, passes=8) * 0.55
+        self.sounds['RESIST'] = _to_sound(clank * np.exp(-t * 14.0), 0.34)
+
+    BLAST = {'LAVA': 'EARTH', 'STEAM': 'WATER', 'ICE': 'WATER', 'SAND': 'AIR', 'MUD': 'EARTH',
+             'TELEKINESIS': 'AIR', 'PLASMA': 'LIGHTNING', 'GRAVITY': 'AIR', 'METAL': 'EARTH',
+             'TIDE': 'WATER'}
 
     def play_blast(self, element):
         self.play(self.BLAST.get(element, element))

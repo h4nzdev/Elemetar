@@ -442,13 +442,34 @@ class Software:
     def __init__(self, meshes, max_particles=3200):
         self.meshes = meshes
         self.max_particles = max_particles
+        self._bg_src = None
+        self._bg_scaled = None
+        self._dots = {}
 
-    def scene(self, particles, mesh_instances, size, background=None, viewport=None, time_sec=0.0):
+    def _dot(self, radius, color):
+        """Cached circular particle sprite so drawing is a plain surface blit."""
+        key = (radius, color)
+        sprite = self._dots.get(key)
+        if sprite is None:
+            if len(self._dots) > 1024:
+                self._dots.clear()
+            sprite = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
+            pygame.draw.circle(sprite, color, (radius, radius), radius)
+            self._dots[key] = sprite
+        return sprite
+
+    def scene(self, particles, mesh_instances, size, background=None, viewport=None, time_sec=0.0,
+              bg_stamp=None):
         surface = pygame.display.get_surface()
         surface.fill(BG)
         view = viewport or surface.get_rect()
         if background is not None:
-            surface.blit(pygame.transform.scale(background, view.size), view)
+            # Re-scaling the webcam frame every frame is expensive; only redo it when the frame changes.
+            if self._bg_src is not background or self._bg_scaled is None or self._bg_scaled.get_size() != view.size:
+                self._bg_src = background
+                self._bg_scaled = (background if background.get_size() == view.size
+                                   else pygame.transform.scale(background, view.size))
+            surface.blit(self._bg_scaled, view)
         aspect = view.width / max(1, view.height)
         v_mat, p_mat = camera_matrices(aspect)
         vp = p_mat @ v_mat
@@ -481,19 +502,37 @@ class Software:
                 if rad >= 6:
                     pygame.draw.circle(surface, hi, (ic[0] - rad // 3, ic[1] - rad // 3), max(2, rad // 3))
 
-        # Draw particles
+        # Draw particles: project every point at once, then batch sprite blits (far cheaper than
+        # one Python-side draw.circle per particle).
         if len(particles) > 0:
-            for row in particles:
-                proj = _project_point(row[0:3], vp, view)
-                if proj is None:
-                    continue
-                sx, sy, w = proj
-                age = float(row[8])
-                fade = max(0.0, min(1.0, (1.0 - age) * 1.4))
-                r = max(1, int(round(float(row[7]) * focal_px * 0.45 / w)))
-                col = tuple(max(0, min(255, int(float(row[3 + c]) * 255 * fade))) for c in range(3))
-                if 0 <= sx < size[0] and 0 <= sy < size[1]:
-                    pygame.draw.circle(surface, col, (int(sx), int(sy)), min(r, 24))
+            pts = np.asarray(particles, dtype=np.float32)
+            hom = pts[:, 0:3] @ vp[:3, :] + vp[3, :]
+            w = hom[:, 3]
+            near = w > 0.05
+            if np.any(near):
+                hom, pts, w = hom[near], pts[near], w[near]
+                sx = view.left + (hom[:, 0] / w * 0.5 + 0.5) * view.width
+                sy = view.top + (-hom[:, 1] / w * 0.5 + 0.5) * view.height
+                inside = ((sx >= view.left) & (sx < view.right) & (sy >= view.top) & (sy < view.bottom)
+                          & (w < 60.0))
+                if np.any(inside):
+                    sx, sy, w, pts = sx[inside], sy[inside], w[inside], pts[inside]
+                    fade = np.clip((1.0 - pts[:, 8]) * 1.4, 0.0, 1.0)
+                    rad = np.clip(np.round(pts[:, 7] * focal_px * 0.45 / w), 1, 24).astype(np.int32)
+                    # Quantize colour so the sprite cache stays small and hit rates stay high.
+                    col = np.clip(pts[:, 3:6] * (255.0 * fade)[:, None], 0, 255).astype(np.int32) // 24 * 24 + 12
+                    groups = {}
+                    for i in range(len(sx)):
+                        key = (int(rad[i]), int(col[i, 0]), int(col[i, 1]), int(col[i, 2]))
+                        bucket = groups.get(key)
+                        if bucket is None:
+                            groups[key] = bucket = []
+                        bucket.append((int(sx[i]), int(sy[i])))
+                    blits = []
+                    for (r, cr, cg, cb), spots in groups.items():
+                        sprite = self._dot(r, (cr, cg, cb))
+                        blits.extend((sprite, pos) for pos in spots)
+                    surface.blits(blits, doreturn=False)
 
     def panel(self, name, surface, location, size):
         pygame.display.get_surface().blit(surface, location)
@@ -540,6 +579,7 @@ class GPU:
 
         self.textures = {}
         self.uploaded = {}
+        self.stamps = {}
 
     def _ensure_bloom(self, view_size):
         bw = max(64, view_size[0] // 4)
@@ -558,7 +598,8 @@ class GPU:
             self.bloom_tex[i] = tex
             self.bloom_fbo[i] = self.ctx.framebuffer(color_attachments=[tex])
 
-    def scene(self, particles, mesh_instances, size, background=None, viewport=None, time_sec=0.0):
+    def scene(self, particles, mesh_instances, size, background=None, viewport=None, time_sec=0.0,
+              bg_stamp=None):
         self.ctx.screen.use()
         self.ctx.viewport = (0, 0, *size)
         self.ctx.clear(*(n / 255 for n in BG), depth=1.0)
@@ -566,7 +607,7 @@ class GPU:
 
         view = viewport or pygame.Rect((0, 0), size)
         if background is not None:
-            self.panel('background', background, view.topleft, size, view.size)
+            self.panel('background', background, view.topleft, size, view.size, stamp=bg_stamp)
 
         aspect = view.width / max(1, view.height)
         v_mat, p_mat = camera_matrices(aspect)
@@ -651,7 +692,7 @@ class GPU:
         self.ctx.viewport = (0, 0, *size)
         self.ctx.enable_only(gl.BLEND)
 
-    def panel(self, name, surface, location, size, draw_size=None):
+    def panel(self, name, surface, location, size, draw_size=None, stamp=None):
         w, h = surface.get_size()
         channels = 3 if name == 'background' else 4
         tex = self.textures.get(name)
@@ -659,9 +700,10 @@ class GPU:
             if tex:
                 tex.release()
             tex = self.textures[name] = self.ctx.texture((w, h), channels)
-        if self.uploaded.get(name) is not surface:
+        if self.uploaded.get(name) is not surface or (stamp is not None and self.stamps.get(name) != stamp):
             tex.write(pygame.image.tostring(surface, 'RGB' if channels == 3 else 'RGBA'))
             self.uploaded[name] = surface
+            self.stamps[name] = stamp
         tex.use()
         w, h = draw_size or (w, h)
         x, y = location

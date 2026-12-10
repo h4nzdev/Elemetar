@@ -3,7 +3,8 @@ import unittest
 import numpy as np
 
 from audio import SoundFX
-from elements import COMBO_PRESETS, ELEMENTS, ElementalSystem, combine
+from elements import (COMBOS, COMBO_PRESETS, ELEMENTS, FOOT_L, GRAB_JOINTS, HEAD, RAGDOLL_BONES,
+                      ROOT, ElementalSystem, EnemyShot, Ragdoll, combine)
 from gestures import Controller
 from rendering import Software, geometry
 
@@ -173,6 +174,9 @@ class ElementalTests(unittest.TestCase):
         self.assertTrue(any(m.kind == 'enemy_body' for m in sys.meshes))
         self.assertTrue(any(m.kind == 'enemy_core' for m in sys.meshes))
 
+        # Sentinel weaknesses only break to their strong element
+        sys.enemy.weakness = 'FIRE'
+
         # Even from a far corner, blasts curve in 3D and auto-hit the distant Target Sentinel
         sys.launch((0.12, 0.85), (0.0, 0.0), 2.5, 1.0, 4/3, element='FIRE')
         self.assertLess(sys.projectiles[-1].pos[2], -0.2)
@@ -188,7 +192,7 @@ class ElementalTests(unittest.TestCase):
         # Follow-up mega blast defeats the enemy and triggers respawn far in depth
         while sys.enemy.alive:
             p = sys.enemy_screen_uv(4/3)
-            sys.launch((p[0], p[1]), (0.0, 0.0), 2.5, 1.0, 4/3, element='LAVA', radius=0.65)
+            sys.launch((p[0], p[1]), (0.0, 0.0), 2.5, 1.0, 4/3, element=sys.enemy.weakness, radius=0.65)
             for _ in range(60):
                 sys.step(0.025, {}, 4/3)
                 seen_events.extend(k for k, _ in sys.events)
@@ -197,12 +201,41 @@ class ElementalTests(unittest.TestCase):
         self.assertIn('DEFEAT', seen_events)
         self.assertGreaterEqual(sys.enemy.defeated, 1)
 
-        # Respawn completes after ~1.25s still far in background
-        for _ in range(40):
+        # One monster at a time: the next wave arrives 3.0 s later, far in the background.
+        for _ in range(85):
             sys.step(0.04, {}, 4/3)
         self.assertTrue(sys.enemy.alive)
         self.assertLessEqual(sys.enemy.pos[2], -12.0)
         self.assertEqual(sys.enemy.hp, sys.enemy.max_hp)
+        self.assertEqual(sys.wave, 2)
+
+    def test_enemy_weakness_resists_and_counterattacks(self):
+        sys = ElementalSystem(max_particles=2000)
+        sys.enemy.weakness = 'WATER'
+        hp0 = sys.enemy.hp
+        seen = []
+        sys.launch((.5, .5), (0.0, 0.0), 2.0, 1.0, 4/3, element='FIRE')
+        for _ in range(90):
+            sys.step(0.03, {}, 4/3)
+            seen.extend(k for k, _ in sys.events)
+        self.assertIn('RESIST', seen)
+        self.assertEqual(sys.enemy.hp, hp0)
+
+        # The matching weak element damages the sentinel
+        sys.launch((.5, .5), (0.0, 0.0), 2.0, 1.0, 4/3, element='WATER')
+        for _ in range(90):
+            sys.step(0.03, {}, 4/3)
+        self.assertLess(sys.enemy.hp, hp0)
+
+        # The sentinel counterattacks and drains visitor vitality
+        sys.clear()
+        start_hp = sys.player_hp
+        for _ in range(400):
+            sys.step(0.04, {}, 4/3)
+            if sys.player_hp < start_hp:
+                break
+        self.assertLess(sys.player_hp, start_hp)
+        self.assertTrue(sys.enemy_shots or sys.player_hp < start_hp)
 
     def test_real_fist_never_pinched_and_forward_push_blasts(self):
         # 1. Real closed fist where thumb tip touches curled index tip must be FIST (not PINCH)
@@ -276,6 +309,157 @@ class ElementalTests(unittest.TestCase):
             sys.recoil['R'] = 0.28
             for _ in range(6):
                 sys.step(0.03, c_far.tracks, 4/3)
+
+    def test_telekinesis_and_its_fusions(self):
+        sys = ElementalSystem(max_particles=1600, enemies=2)
+        sys.enemy_enabled = False
+        sys.set_element(ELEMENTS.index('TELEKINESIS'))
+        for _ in range(10):
+            sys.step(0.03, {}, 4/3, intensity=1.2, fallback_pos=(.5, .5))
+        self.assertGreater(len(sys.pack_particles()), 60)
+        # Nothing but the purple glow: no crystal, no debris ring, no water-shader orb.
+        self.assertFalse(any(m.kind in ('water_orb', 'blast_core', 'rock', 'ice', 'lava', 'mud_orb')
+                             for m in sys.meshes))
+        pts = sys.pack_particles()
+        self.assertGreater(float(pts[:, 5].mean()), float(pts[:, 3].mean()))   # blue > red
+        self.assertGreater(float(pts[:, 3].mean()), float(pts[:, 4].mean()))   # red > green
+        for elem, parts in (('PLASMA', ('TELEKINESIS', 'FIRE')), ('GRAVITY', ('TELEKINESIS', 'AIR')),
+                            ('METAL', ('TELEKINESIS', 'EARTH')), ('TIDE', ('TELEKINESIS', 'WATER'))):
+            self.assertIn(elem, COMBOS.values())
+            self.assertEqual(combine(*parts), elem)
+            sys.launch((.5, .5), (0.0, 0.0), 2.0, .8, 4/3, element=elem)
+            self.assertIn(('BLAST', elem), sys.events)
+
+    def test_special_meter_and_game_over(self):
+        sys = ElementalSystem(max_particles=1200, enemies=3)
+        sys.step(0.03, {}, 4/3)
+        self.assertIsNone(sys.trigger_special())
+        sys.special_charge = sys.max_special
+        self.assertTrue(sys.special_ready)
+        self.assertEqual(sys.trigger_special(), 'TELEKINESIS')
+        self.assertFalse(sys.special_ready)
+        self.assertTrue(all(e.hp < e.max_hp for e in sys.enemies))
+        self.assertIn(('SPECIAL', 'TELEKINESIS'), sys.events)
+
+        sys.player_hp = 10.0
+        sys._player_hit(EnemyShot(np.zeros(3, np.float32), np.zeros(3, np.float32)))
+        self.assertTrue(sys.game_over)
+        self.assertIn('GAME_OVER', [k for k, _ in sys.events])
+        for _ in range(30):
+            sys.step(0.04, {}, 4/3)
+        self.assertTrue(sys.game_over)
+        sys.clear()
+        self.assertFalse(sys.game_over)
+        self.assertEqual(sys.player_hp, sys.player_max_hp)
+        self.assertTrue(all(e.alive for e in sys.enemies))
+
+    def test_waves_arrive_one_at_a_time_with_shrinking_delay(self):
+        sys = ElementalSystem(max_particles=1200, enemies=2)   # always one monster, even if asked for two
+        self.assertEqual((sys.wave, len(sys.enemies), sys.pending), (1, 1, 0))
+        self.assertEqual(sys.enemies[0].kind, 'BRUTE')
+        sys.step(0.03, {}, 4/3)
+        kinds = [m.kind for m in sys.meshes]
+        self.assertEqual(kinds.count('enemy_core'), 2)         # two glowing eyes
+        self.assertGreaterEqual(kinds.count('enemy_body'), 4)  # body, head, two horns
+
+        # Killing the only monster starts the wave-1 countdown: 3.0 s, then one new monster.
+        sys._defeat(sys.enemies[0], 'FIRE')
+        self.assertAlmostEqual(sys.wave_timer, 3.0, places=2)
+        for _ in range(30):                                     # 0.9 s later nothing has spawned
+            sys.step(0.03, {}, 4/3)
+        self.assertEqual((sys.wave, len(sys.enemies)), (1, 1))
+
+        seen = []
+        for _ in range(80):                                     # 2.4 s more: wave 2 arrives
+            sys.step(0.03, {}, 4/3)
+            seen.extend(k for k, _ in sys.events)
+        self.assertEqual((sys.wave, len(sys.enemies)), (2, 1))
+        self.assertEqual(sys.enemies[0].kind, 'STALKER')
+        self.assertIn('WAVE', seen)
+        self.assertAlmostEqual(sys.spawn_delay, 2.5, places=2)
+
+    def test_ragdoll_stands_and_never_hurts_itself(self):
+        sys = ElementalSystem(max_particles=800, enemies=1)
+        sys.enemy_attacks = False
+        e = sys.enemy
+        hp0 = e.hp
+        for _ in range(120):                                # 3.6 s of idle flailing
+            sys.step(0.03, {}, 4/3)
+        self.assertEqual(e.hp, hp0)                         # dangling limbs are not damage
+        self.assertGreater(float(e.body.p[ROOT][1]), 0.2)   # pelvis stays up on its legs
+        self.assertLess(float(e.body.p[FOOT_L][1]), 0.0)
+        for k, (a, b, _) in enumerate(RAGDOLL_BONES):
+            span = float(np.linalg.norm(e.body.p[b] - e.body.p[a]))
+            self.assertAlmostEqual(span, float(e.body.rest[k]), delta=0.18)
+
+    def test_corpse_collapses_and_stays_in_the_arena(self):
+        sys = ElementalSystem(max_particles=800, enemies=1)
+        e = sys.enemy
+        head_y = float(e.body.p[HEAD][1])
+        sys._defeat(e, 'FIRE')
+        self.assertFalse(e.alive)
+        self.assertGreater(e.corpse_time, 0.0)
+        for _ in range(40):
+            sys.step(0.03, {}, 4/3)
+        self.assertLess(float(e.body.p[HEAD][1]), head_y - 0.2)   # it drops limp where it died
+        self.assertTrue(any(m.kind == 'enemy_body' for m in sys.meshes))
+
+    def test_monsters_can_be_made_passive(self):
+        sys = ElementalSystem(max_particles=800, enemies=1)
+        sys.enemy_attacks = False
+        for _ in range(200):
+            sys.step(0.05, {}, 4/3)
+        self.assertEqual(sys.enemy_shots, [])
+        self.assertFalse(any(e.attack_charge > 0.0 for e in sys.enemies))
+        self.assertNotIn('ENEMY_CHARGE', [k for k, _ in sys.events])
+        self.assertEqual(sys.player_hp, sys.player_max_hp)
+
+        sys.enemy_attacks = True
+        seen = []
+        for _ in range(400):
+            sys.step(0.05, {}, 4/3)
+            seen.extend(k for k, _ in sys.events)
+        self.assertIn('ENEMY_CHARGE', seen)
+
+    def test_telekinesis_grab_and_slam(self):
+        c = Controller()
+        palm = make_hand(.5, .5)
+        palm[4] = palm[8] + np.array([.004, .004])   # thumb + index pinch
+        c.update([palm], 0.0, 4/3)
+        c.update([palm], 0.10, 4/3)
+        self.assertEqual(next(iter(c.tracks.values())).pose, 'PINCH')
+
+        sys = ElementalSystem(max_particles=1200, enemies=2)
+        sys.set_element(ELEMENTS.index('TELEKINESIS'))
+        far_z = sys.enemy.pos[2]
+        for _ in range(10):                                 # a short dwell locks the grab
+            sys.step(0.03, c.tracks, 4/3)
+        self.assertIs(sys.grabbed, sys.enemy)
+        self.assertIn(sys.grab_joint, GRAB_JOINTS)          # a limb, not the whole body
+        for _ in range(10):
+            sys.step(0.03, c.tracks, 4/3)
+        self.assertGreater(sys.enemy.pos[2], far_z + 5.0)   # dragged toward the visitor
+
+        hp0 = sys.enemy.hp
+        c.update([], 0.50, 4/3)                             # hand leaves the frame -> slam
+        sys.step(0.03, c.tracks, 4/3)
+        self.assertIsNone(sys.grabbed)
+        self.assertLess(sys.enemy.hp, hp0)
+        self.assertIn('SLAM', [k for k, _ in sys.events])
+        for _ in range(30):                                 # the thrown body really hits the floor
+            sys.step(0.03, c.tracks, 4/3)
+        self.assertLessEqual(float(np.min(sys.enemy.body.p[:, 1])), Ragdoll.FLOOR_Y + 0.05)
+        self.assertGreater(hp0 - sys.enemy.hp, 20.0)        # momentum, not a flat slam number
+
+        # No fist or pinch needed: an open palm hovering over a monster grabs it too.
+        c2 = Controller()
+        open_hand = make_hand(.5, .5)
+        c2.update([open_hand], 0.0, 4/3)
+        sys2 = ElementalSystem(max_particles=800, enemies=2)
+        sys2.set_element(ELEMENTS.index('TELEKINESIS'))
+        for _ in range(10):
+            sys2.step(0.03, c2.tracks, 4/3)
+        self.assertIs(sys2.grabbed, sys2.enemy)
 
     def test_cpu_fallback_and_audio_init(self):
         os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')

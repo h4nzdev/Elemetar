@@ -18,11 +18,15 @@ def hand_features(points, aspect):
     ratio = length(metric[4] - metric[8]) / palm_w
     extended = True
     straight = []
+    margins = []   # positive when the finger is straight, negative when it is folded
     for base, joint, tip in [(2, 3, 4), (5, 6, 8), (9, 10, 12), (13, 14, 16), (17, 18, 20)]:
         a, b = metric[joint] - metric[base], metric[tip] - metric[joint]
-        aligned = np.dot(a, b) > .55 * length(a) * length(b)
+        denom = length(a) * length(b)
+        align = float(np.dot(a, b) / denom) if denom > 1e-9 else 0.0
+        aligned = align > .55
         straight.append(aligned)
         extended &= aligned
+        margins.append((align - .55) / .45)
 
     # Palm center in normalized image coordinates (stable anchor for elemental effects)
     palm_center = p[[0, 5, 9, 13, 17]].mean(axis=0)
@@ -44,12 +48,32 @@ def hand_features(points, aspect):
     real_fist = curled_all and not extended and tips is None and palm_len > .35 * palm_w
     open_release = sum(straight[1:]) >= 2 and not real_fist
 
+    # Pose confidence: how clearly the geometry supports each pose, so the controller can ignore
+    # ambiguous frames instead of hard-committing to whichever flag happened to win.
+    open_conf = float(np.clip(min(margins[1:]), 0.0, 1.0))
+    fist_conf = float(np.clip(-max(margins[1:]), 0.0, 1.0))
+    # Release clarity looks only at the fingers that are actually extended, so a partially opened
+    # fist still fires while a hand hovering on the straightness threshold does not.
+    raised_margins = [m for m in margins[1:] if m > 0.0]
+    release_conf = float(np.clip(min(raised_margins), 0.0, 1.0)) if raised_margins else 0.0
+    peace_parts = []
+    for i, joint, tip in ((1, 6, 8), (2, 10, 12)):
+        rise = (metric[joint, 1] - .10 * palm_w - metric[tip, 1]) / (.10 * palm_w)
+        peace_parts.append(min(rise, margins[i] * 2.0))
+    for i, joint, tip in ((3, 14, 16), (4, 18, 20)):
+        curl = (length(metric[joint] - metric[0]) - length(metric[tip] - metric[0])) / palm_w
+        if not straight[i]:
+            curl = max(curl, .30)   # a folded finger belongs to the peace sign
+        peace_parts.append(curl / .30)
+    peace_conf = float(np.clip(min(peace_parts), 0.0, 1.0))
+
     # Aim direction: wrist -> middle knuckle (where the fingers point), image coordinates
     aim = p[9] - p[0]
     n = float(np.linalg.norm(aim * [aspect, 1]))
     aim = aim / max(1e-5, float(np.linalg.norm(aim))) if n > 1e-5 else np.array([0.0, -1.0])
 
-    return metric[0], (p[4] + p[8]) / 2, ratio, extended, tips, palm_center, real_fist, aim, palm_w, open_release
+    return (metric[0], (p[4] + p[8]) / 2, ratio, extended, tips, palm_center, real_fist, aim, palm_w,
+            open_release, open_conf, fist_conf, peace_conf, release_conf)
 
 
 @dataclass
@@ -75,6 +99,8 @@ class Track:
     last_fist: float = -10.0
     fist_charge: float = 0.0
     proximity: float = 1.0
+    pose_conf: float = 0.0
+    ambiguous: bool = False
     history: list = field(default_factory=list)
     palm_history: list = field(default_factory=list)
 
@@ -92,6 +118,7 @@ class Controller:
     swipe_cooldown = .40
     release_window = .55     # fist -> open hand within this time fires a release blast
     release_charge = .16
+    pose_margin = .25        # minimum pose confidence before a gesture may commit or fire
 
     def __init__(self, enter=.25, release=.40):
         self.enter, self.release = enter, release
@@ -128,11 +155,12 @@ class Controller:
         if self.tracks and now - self.last > self.timeout:
             self.clear('LOST')
 
-    def _check_blast(self, track, stamp, aspect, palm_raw, aim, palm_w, open_release):
+    def _check_blast(self, track, stamp, aspect, palm_raw, aim, palm_w, open_release, release_conf):
         """Require fist -> open hand release so moving hands or fusing never blasts randomly."""
         if track.peace or track.pinched or stamp - track.last_swipe < self.swipe_cooldown:
             return None
-        if (open_release and stamp - track.last_fist <= self.release_window
+        if (open_release and release_conf >= self.pose_margin
+                and stamp - track.last_fist <= self.release_window
                 and track.fist_charge >= self.release_charge):
             return tuple(track.palm), (0.0, 0.0), 2.2, max(.65, track.fist_charge), track.side
         return None
@@ -175,7 +203,8 @@ class Controller:
                        if np.linalg.norm(features[i][0] - old[k].wrist) < limit}
 
         self.tracks = {}
-        for i, (wrist, point, ratio, extended, tips, palm_center, fist, aim, palm_w, open_release) in enumerate(features):
+        for i, (wrist, point, ratio, extended, tips, palm_center, fist, aim, palm_w, open_release,
+                open_conf, fist_conf, peace_conf, release_conf) in enumerate(features):
             key = matched.get(i, max(old, default=-1) + 1 + i)
             is_new = key not in old
             track = old.get(key) or Track(wrist, point, stamp, palm=palm_center.copy())
@@ -201,6 +230,9 @@ class Controller:
             track.pinched = (not fist) and (ratio < (self.release if track.pinched else self.enter))
             track.open_palm = extended and not track.pinched
             track.fist = fist
+            pinch_conf = float(np.clip(
+                (self.enter - ratio) / max(1e-3, self.enter) if track.pinched
+                else (ratio - self.release) / .4, 0.0, 1.0))
 
             # Peace sign hold switches this hand's element; also keeps the legacy cast trigger
             if tips is None or track.pinched:
@@ -220,22 +252,29 @@ class Controller:
                 elif stamp - track.pose_since >= .12:
                     track.energy_point = tips if track.energy_point is None else track.energy_point + alpha * (tips - track.energy_point)
                 if stamp - track.pose_since >= self.peace_hold:
-                    track.peace = True
-                    if stamp - track.last_peace >= self.peace_cooldown:
+                    # Only a clearly read peace sign may switch elements; ambiguous frames hold off.
+                    track.peace = peace_conf >= self.pose_margin
+                    if track.peace and stamp - track.last_peace >= self.peace_cooldown:
                         self.switch_events += 1
                         self.switch_sides.append(track.side or ('L' if track.palm[0] < .5 else 'R'))
                         track.last_peace = stamp
 
+            # Commit a pose only when the geometry clearly supports it. A low-confidence frame keeps
+            # the previous pose so the CV does not have to guess between near-tied gestures.
             if track.peace:
-                track.pose = 'PEACE'
+                raw_pose, raw_conf = 'PEACE', peace_conf
             elif track.pinched:
-                track.pose = 'PINCH'
+                raw_pose, raw_conf = 'PINCH', pinch_conf
             elif track.fist:
-                track.pose = 'FIST'
+                raw_pose, raw_conf = 'FIST', fist_conf
             elif track.open_palm:
-                track.pose = 'OPEN_PALM'
+                raw_pose, raw_conf = 'OPEN_PALM', open_conf
             else:
-                track.pose = 'NEUTRAL'
+                raw_pose, raw_conf = 'NEUTRAL', 1.0
+            track.ambiguous = raw_pose != track.pose and raw_conf < self.pose_margin
+            if not track.ambiguous:
+                track.pose = raw_pose
+                track.pose_conf = raw_conf
 
             # Charge builds quickly while the fist is held
             if track.fist:
@@ -251,7 +290,8 @@ class Controller:
                     track.fist_charge = 0.0
 
             if not is_new and stamp - track.born >= .06:
-                blast = self._check_blast(track, stamp, aspect, palm_center, aim, palm_w, open_release)
+                blast = self._check_blast(track, stamp, aspect, palm_center, aim, palm_w, open_release,
+                                          release_conf)
                 if blast is not None:
                     self.swipes.append(blast)
                     track.last_swipe = stamp
